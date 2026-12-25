@@ -53,6 +53,16 @@ node_id=1
 # hysteria_masquerade={"type":"proxy","proxy":{"url":"https://www.example.com/","rewriteHost":true}}
 # 节点设置 hysteria_masquerade={} 可关闭继承的伪装；修改后重启
 
+# ---- Hysteria2 Gecko / 端口跳跃（可选）----
+# Gecko 密码必填；未知 obfs 类型会阻止启动，不退回明文
+# hysteria_obfs_type=gecko
+# hysteria_obfs_password=CHANGE_ME
+# 跳跃范围支持单端口、闭区间、逗号/分号；仍只监听真实 UDP 端口
+# hysteria_hop_ports=20000-20010,30000;40000-40002
+# hysteria_hop_interval=30
+# 默认只打印 NAT 计划；true 仅在 Linux + root/CAP_NET_ADMIN 下维护 nftables 规则
+# hop_firewall_auto=false
+
 # ---- Proxy Protocol（可选）----
 # Docker / docker-compose 可直接用同名环境变量覆盖这些配置。
 # proxy_protocol：TCP 入站是否接收 Proxy Protocol；Mieru TCP 也支持
@@ -192,7 +202,7 @@ node_id=1
 # 但如果宿主机时间严重漂移且面板时间也不可用，仍可能导致握手失败。
 
 # ---- WebSocket 心跳（1.3.1 起，可选）----
-# VMess/VLESS WS 主动 Ping，单位秒，默认 0 关闭，范围 0..86400
+# VMess/VLESS/Trojan WS 主动 Ping，单位秒，默认 0 关闭，范围 0..86400
 # 可在节点 [USER] 区覆盖；不延长 tcp_timeout / udp_timeout
 # ws_heartbeat=30
 
