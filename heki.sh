@@ -1561,12 +1561,163 @@ do_config() {
     echo -e "${YELLOW}应用修改需重启: $(context_command "restart")（影响本实例所有节点）${NC}"
 }
 
+do_features() {
+    echo "新功能配置指引（只显示示例，不修改配置）"
+    echo ""
+    echo "WebSocket 心跳：适用于 VMess / VLESS / Trojan 的 WS、WS+TLS，默认关闭。"
+    echo "  $(context_command 'config') ws_heartbeat=30"
+    echo "  关闭：$(context_command 'config') ws_heartbeat=0"
+    echo ""
+    echo "Hysteria2 Gecko：客户端需要支持 Gecko，并使用相同密码。"
+    echo "  $(context_command 'config') hysteria_obfs_type=gecko hysteria_obfs_password=你的混淆密码"
+    echo ""
+    echo "Hysteria2 端口跳跃：先配置客户端端口范围并放行 UDP；默认仅输出转发计划。"
+    echo "  $(context_command 'config') hysteria_hop_ports=20000-20010 hysteria_hop_interval=30 hop_firewall_auto=false"
+    echo "  如需自动维护规则，确认 nftables 和 root/CAP_NET_ADMIN 权限后再设置 hop_firewall_auto=true。"
+    if ! command -v nft >/dev/null 2>&1; then
+        echo "  当前未找到 nft：Debian/Ubuntu 用 apt-get install nftables；Alpine 用 apk add nftables。"
+    fi
+    echo ""
+    echo "PPanel 多监听：在支持该能力的面板配置监听和证书，Heki 自动获取。"
+    echo "  新版 listener 模式运行所有启用监听；旧模式继续按 server_type 选择协议。"
+    echo ""
+    echo "以上示例写入当前实例的主配置，可能影响多个节点；单节点差异写入对应 nodes/node_<ID>.conf 的 [USER] 区。"
+    echo "配置修改后执行：$(context_command 'restart')"
+    echo "查看最终配置：$(context_command 'config --effective')"
+    echo "完整示例：https://hekicore.github.io/heki-docs/#/heki/config-examples"
+}
+
+do_backup() (
+    check_root
+    if [[ $# -gt 1 ]]; then
+        echo "用法: $(context_command backup) [备份目录]" >&2
+        return 1
+    fi
+    umask 077
+    local source_dir destination staging archive scope existing_parent
+    source_dir=$(cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P) || {
+        echo "配置目录不存在或不可读: $INSTALL_DIR" >&2
+        return 1
+    }
+    destination="${1:-/var/backups/heki}"
+    existing_parent="$destination"
+    while [[ ! -e "$existing_parent" && ! -L "$existing_parent" ]]; do
+        existing_parent=$(dirname -- "$existing_parent")
+    done
+    existing_parent=$(cd -- "$existing_parent" 2>/dev/null && pwd -P) || return 1
+    case "$existing_parent/" in
+        "$source_dir/"*)
+            echo "备份目录不能位于待备份配置目录内，请选择其他位置。" >&2
+            return 1
+            ;;
+    esac
+    mkdir -p -- "$destination" || return 1
+    destination=$(cd -- "$destination" && pwd -P) || return 1
+    case "$destination/" in
+        "$source_dir/"*)
+            echo "备份目录不能位于待备份配置目录内，请选择其他位置。" >&2
+            return 1
+            ;;
+    esac
+    scope=all
+    [[ "$SERVICE_NAME" == heki ]] || scope="${SERVICE_NAME#heki@}"
+    staging=$(mktemp -d "$destination/heki-${scope}-$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
+    archive="$staging/config.tar.gz"
+    trap '[[ -z "$staging" ]] || rm -rf -- "$staging"' EXIT
+    trap 'exit 1' INT TERM
+    # Do not dereference links: external certificates and other targets need separate backups.
+    if ! tar -czf "$archive" -C "$(dirname "$source_dir")" "$(basename "$source_dir")"; then
+        echo "备份失败（目录可能正在变化），未保留不完整备份；请停止相关实例后重试。" >&2
+        return 1
+    fi
+    chmod 600 "$archive" || return 1
+    tar -tzf "$archive" >/dev/null || return 1
+    staging=""
+    echo "备份文件: $archive"
+    echo "范围: ${source_dir}（含隐藏文件，软链接保留为链接；目录外文件需另行备份）"
+    echo "备份包含密钥，请妥善保存。运行中的状态可能继续变化，升级备份请先停止相关实例。"
+)
+
+do_doctor() {
+    check_root
+    local problems=0 load_state active_state pid install_lock
+    echo "$(service_label) 本地自检（不修改配置，不启动或重启服务）"
+    if [[ -x "$BIN_PATH" ]] && "$BIN_PATH" -v >/dev/null 2>&1; then
+        echo "[正常] 程序存在且可执行"
+    else
+        echo "[异常] 程序缺失或无法执行，请重新安装"
+        problems=$((problems + 1))
+    fi
+    if [[ -r "$CONFIG_FILE" && -s "$CONFIG_FILE" ]]; then
+        echo "[正常] 主配置存在且可读: $CONFIG_FILE"
+        if grep -Eq '^[[:space:]]*(panel_url|webapi_url)[[:space:]]*=[[:space:]]*https?://your-panel[.]com([/[:space:]]|$)' "$CONFIG_FILE"; then
+            echo "[提示] 主配置仍含示例面板地址，请完成配置"
+            problems=$((problems + 1))
+        fi
+    else
+        echo "[异常] 主配置缺失、为空或不可读: $CONFIG_FILE"
+        problems=$((problems + 1))
+    fi
+    case "$SERVICE_MANAGER" in
+        systemd)
+            load_state=$(systemctl show "$SERVICE_NAME" --property=LoadState --value 2>/dev/null) || load_state=unknown
+            if [[ "$load_state" != loaded ]]; then
+                echo "[异常] 服务未正确加载，请检查服务文件或重新安装"
+                problems=$((problems + 1))
+            fi
+            active_state=$(systemctl show "$SERVICE_NAME" --property=ActiveState --value 2>/dev/null) || active_state=unknown
+            case "$active_state" in
+                active)
+                    pid=$(service_main_pid) || pid=""
+                    if [[ -n "$pid" ]]; then
+                        echo "[正常] 服务运行中，PID: $pid"
+                    else
+                        echo "[异常] 服务显示运行，但未找到存活的主进程"
+                        problems=$((problems + 1))
+                    fi
+                    ;;
+                inactive) echo "[提示] 服务已停止；需要运行时使用: $(context_command start)" ;;
+                *)
+                    echo "[异常] 服务启动失败、正在切换状态或无法读取状态；查看: $(context_command log)"
+                    problems=$((problems + 1))
+                    ;;
+            esac
+            ;;
+        openrc)
+            if [[ ! -x "$OPENRC_SERVICE_FILE" ]]; then
+                echo "[异常] OpenRC 服务文件缺失或不可执行"
+                problems=$((problems + 1))
+            elif service_is_active; then
+                echo "[正常] OpenRC 服务运行中"
+            else
+                echo "[提示] OpenRC 服务未运行；查看: $(context_command log)"
+            fi
+            ;;
+        *)
+            echo "[异常] 未识别到 systemd 或 OpenRC 服务管理器"
+            problems=$((problems + 1))
+            ;;
+    esac
+    install_lock="$(dirname "$BIN_PATH").install-lock"
+    if [[ -e "$install_lock" || -L "$install_lock" ]]; then
+        echo "[提示] 检测到安装锁: ${install_lock}；先确认是否仍有安装任务，不要直接删除"
+        problems=$((problems + 1))
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        echo "[正常] 已安装可选 nftables 工具"
+    else
+        echo "[提示] 未安装可选 nftables；仅自动管理端口跳跃防火墙规则时需要"
+    fi
+    echo "自检完成，需检查项: ${problems}。未验证全部配置参数、面板连通性或客户端业务。"
+    [[ "$problems" == 0 ]]
+}
+
 do_update() {
     check_root
 
     local GITHUB_REPO="hekicore/heki"
     local INSTALL_URL="https://api.github.com/repos/${GITHUB_REPO}/contents/install.sh"
-    local CHANNEL="$1"
+    local CHANNEL="${1:-}"
 
     if [ "${CHANNEL}" = "beta" ]; then
         echo -e "${YELLOW}正在更新到最新测试版 (beta)...${NC}"
@@ -1574,37 +1725,38 @@ do_update() {
         echo -e "${GREEN}正在检查更新...${NC}"
     fi
 
-    local TMP_INSTALL=$(mktemp)
-    if curl -sL -H "Accept: application/vnd.github.v3.raw" -o "${TMP_INSTALL}" "${INSTALL_URL}" && [ -s "${TMP_INSTALL}" ]; then
+    local TMP_INSTALL result
+    TMP_INSTALL=$(mktemp) || return 1
+    if curl -fsSL -H "Accept: application/vnd.github.v3.raw" -o "${TMP_INSTALL}" "${INSTALL_URL}" && [ -s "${TMP_INSTALL}" ]; then
         if head -1 "${TMP_INSTALL}" | grep -q "^#!/bin/bash" && bash -n "${TMP_INSTALL}" >/dev/null 2>&1; then
             echo -e "${GREEN}正在更新...${NC}"
+            result=0
             if [ "${CHANNEL}" = "beta" ]; then
-                bash "${TMP_INSTALL}" --beta
+                bash "${TMP_INSTALL}" --beta || result=$?
             elif [ -n "${CHANNEL}" ]; then
-                bash "${TMP_INSTALL}" "${CHANNEL}"
+                bash "${TMP_INSTALL}" "${CHANNEL}" || result=$?
             else
-                bash "${TMP_INSTALL}"
+                bash "${TMP_INSTALL}" || result=$?
             fi
             rm -f "${TMP_INSTALL}"
-            return
+            return "$result"
         fi
     fi
     rm -f "${TMP_INSTALL}"
 
     echo -e "${RED}更新失败，请手动运行:${NC}"
-    if [ "${CHANNEL}" = "beta" ]; then
-        echo -e "  bash <(curl -Ls ${INSTALL_URL}) --beta"
-    else
-        echo -e "  bash <(curl -Ls ${INSTALL_URL})"
+    printf '  curl -fsSL -H %q -o /tmp/heki-install.sh %q && bash /tmp/heki-install.sh' 'Accept: application/vnd.github.v3.raw' "$INSTALL_URL"
+    if [ "$CHANNEL" = beta ]; then
+        printf ' --beta'
+    elif [ -n "$CHANNEL" ]; then
+        printf ' %q' "$CHANNEL"
     fi
+    printf '\n'
+    return 1
 }
 
 do_install() {
-    check_root
-    local GITHUB_REPO="hekicore/heki"
-    local INSTALL_URL="https://api.github.com/repos/${GITHUB_REPO}/contents/install.sh"
-    echo -e "${GREEN}正在重新安装...${NC}"
-    bash <(curl -sL -H "Accept: application/vnd.github.v3.raw" "${INSTALL_URL}")
+    do_update
 }
 
 do_uninstall() {
@@ -1685,7 +1837,7 @@ do_setup() {
 
     # 面板协议选择/探测提示
     echo -e "${CYAN}面板协议选择/探测提示（server_type）:${NC}"
-    echo "各节点的实际协议由面板解析；PPanel 多协议节点会用此项选择协议。"
+    echo "各节点的实际协议由面板解析；PPanel 旧模式用此项选择协议；listener 模式运行面板启用的全部监听。"
     echo -e "  ${GREEN}1.${NC} v2ray / vmess（默认）"
     echo -e "  ${GREEN}2.${NC} vless"
     echo -e "  ${GREEN}3.${NC} ss (Shadowsocks)"
@@ -3278,7 +3430,18 @@ do_instance() {
             done
             ;;
 
-        start|stop|restart|status|log|enable|disable|config|modify|node|cert|reality)
+        backup|doctor)
+            if [[ -z "$instance_name" ]]; then
+                echo "请提供实例名: heki instance ${action} <实例名>" >&2
+                return 1
+            fi
+            use_instance_context "$instance_name" || return 1
+            # Backup and diagnosis remain usable when service files are missing.
+            shift 2
+            if [[ "$action" == backup ]]; then do_backup "$@"; else do_doctor; fi
+            ;;
+
+        start|stop|restart|status|log|enable|disable|config|modify|node|cert|reality|features)
             if [ -z "${instance_name}" ]; then
                 echo -e "${RED}请提供实例名${NC}"
                 echo -e "${YELLOW}例如: heki instance ${action} hk-a${NC}"
@@ -3300,6 +3463,7 @@ do_instance() {
                     shift 2
                     do_config "$@"
                     ;;
+                features) do_features ;;
                 modify) do_modify ;;
                 node)
                     shift 2
@@ -3324,6 +3488,8 @@ do_instance() {
             echo "  heki instance stop <实例名>"
             echo "  heki instance restart <实例名>"
             echo "  heki instance status <实例名>"
+            echo "  heki instance backup <实例名> [备份目录]"
+            echo "  heki instance doctor <实例名>"
             echo "  heki instance log <实例名>"
             echo "  heki instance enable <实例名>"
             echo "  heki instance disable <实例名>"
@@ -3381,12 +3547,15 @@ show_menu() {
     printf "  ${GREEN}%2s.${NC} %s\n" "15" "更新 Heki（测试版）"
     printf "  ${GREEN}%2s.${NC} %s\n" "16" "卸载 Heki"
     printf "  ${GREEN}%2s.${NC} %s\n" "17" "查看版本"
+    printf "  ${GREEN}%2s.${NC} %s\n" "18" "新功能配置指引"
+    printf "  ${GREEN}%2s.${NC} %s\n" "19" "备份配置目录"
+    printf "  ${GREEN}%2s.${NC} %s\n" "20" "本地故障自检"
 
     echo -e "${CYAN}${MENU_DIVIDER}${NC}"
     printf "  ${GREEN}%2s.${NC} %s\n" "0" "退出"
     echo ""
 
-    read -p "请输入选项 [0-17]: " choice
+    read -p "请输入选项 [0-20]: " choice
     case ${choice} in
         1) do_start ;;
         2) do_stop ;;
@@ -3405,6 +3574,9 @@ show_menu() {
         15) do_update beta ;;
         16) do_uninstall ;;
         17) do_version ;;
+        18) do_features ;;
+        19) do_backup ;;
+        20) do_doctor ;;
         0|"") exit 0 ;;
         *) echo -e "${RED}无效选项${NC}" ;;
     esac
@@ -3435,6 +3607,7 @@ show_help() {
     echo "  config             查看默认值摘要和节点启动状态"
     echo "  config --raw       查看完整主配置原文（含高级面板协议参数）"
     echo "  config --effective 查看各节点参数的最终值及来源"
+    echo "  features           心跳、Gecko、端口跳跃及 PPanel 多监听配置指引"
     echo "  config k=v k2=v2   快速修改配置项"
     echo "  modify             交互式修改配置"
     echo "  setup              交互式配置引导"
@@ -3447,6 +3620,8 @@ show_help() {
     echo "  instance list      查看实例列表"
     echo "  instance add <N> [k=v ...]   一键配置命名实例"
     echo "  instance setup <N> [k=v ...] 覆盖已有实例配置"
+    echo "  instance backup <N> [目录]  备份指定实例配置目录"
+    echo "  instance doctor <N>         自检指定实例"
     echo "  instance ...       管理命名实例（start/stop/restart/status/log 等）"
 
     echo ""
@@ -3463,6 +3638,8 @@ show_help() {
     echo "  update             更新到最新正式版"
     echo "  update x.x.x       更新到指定版本"
     echo "  update beta        更新到最新测试版"
+    echo "  backup [目录]      备份整个 /etc/heki（默认保存到 /var/backups/heki）"
+    echo "  doctor             本地安装与服务自检，不修改配置"
     echo "  install            重新安装"
     echo "  uninstall          卸载"
 
@@ -3496,6 +3673,9 @@ case "$1" in
     config)     shift; do_config "$@" ;;
     instance)   shift; do_instance "$@" ;;
     node)       do_node "$2" "$3" ;;
+    features)   do_features ;;
+    backup)     shift; do_backup "$@" ;;
+    doctor)     do_doctor ;;
     modify)     do_modify ;;
     update)     do_update "$2" ;;
     install)    do_install ;;

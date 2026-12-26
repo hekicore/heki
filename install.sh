@@ -7,7 +7,6 @@ cyan='\033[0;36m'
 bold='\033[1m'
 plain='\033[0m'
 
-cur_dir=$(pwd)
 SERVICE_MANAGER=""
 SYSTEMD_SERVICE_DIR="${HEKI_SYSTEMD_SERVICE_DIR:-/etc/systemd/system}"
 OPENRC_SERVICE_FILE="${HEKI_OPENRC_SERVICE_FILE:-/etc/init.d/heki}"
@@ -120,8 +119,8 @@ if [[ "${HEKI_INSTALL_LIB_ONLY:-0}" != "1" ]]; then
     elif [[ $arch == "aarch64" || $arch == "arm64" ]]; then
         arch="arm64"
     else
-        arch="amd64"
-        echo -e "${red}检测架构失败，使用默认架构: ${arch}${plain}"
+        echo -e "${red}不支持的 CPU 架构: ${arch}${plain}"
+        exit 1
     fi
 
     # 解析参数
@@ -323,7 +322,7 @@ service_unit_installed() {
 
 write_openrc_service_file() {
     local target="$1"
-    cat > "${target}" <<EOF
+    cat > "${target}" <<EOF || return 1
 #!/sbin/openrc-run
 
 name="Heki"
@@ -344,8 +343,8 @@ depend() {
 start_pre() {
     checkpath --directory --mode 0755 /run
     checkpath --directory --mode 0755 "${OPENRC_LOG_DIR}"
-    checkpath --file --mode 0644 "${log_file}"
-    checkpath --file --mode 0644 "${err_file}"
+    checkpath --file --mode 0644 "\${log_file}"
+    checkpath --file --mode 0644 "\${err_file}"
 }
 
 start() {
@@ -355,9 +354,9 @@ start() {
         --background \
         --make-pidfile \
         --pidfile "${OPENRC_PIDFILE}" \
-        --stdout "${log_file}" \
-        --stderr "${err_file}" \
-        --exec "${command}" -- \${command_args}
+        --stdout "\${log_file}" \
+        --stderr "\${err_file}" \
+        --exec "\${command}" -- \${command_args}
     eend \$?
 }
 
@@ -374,20 +373,19 @@ EOF
 
 install_runtime_service_files() {
     local source_dir="${1:-.}"
-    rm -f "${SYSTEMD_SERVICE_DIR}/heki.service" "${SYSTEMD_SERVICE_DIR}/heki@.service" "${OPENRC_SERVICE_FILE}"
 
     if [[ "${SERVICE_MANAGER}" == "openrc" ]]; then
-        mkdir -p "$(dirname "${OPENRC_SERVICE_FILE}")"
+        mkdir -p "$(dirname "${OPENRC_SERVICE_FILE}")" || return 1
         if [[ -f "${source_dir}/heki.openrc" && ! -L "${source_dir}/heki.openrc" ]]; then
-            install -m 755 "${source_dir}/heki.openrc" "${OPENRC_SERVICE_FILE}"
+            install -m 755 "${source_dir}/heki.openrc" "${OPENRC_SERVICE_FILE}" || return 1
         else
-            write_openrc_service_file "${OPENRC_SERVICE_FILE}"
+            write_openrc_service_file "${OPENRC_SERVICE_FILE}" || return 1
         fi
         return 0
     fi
 
-    mkdir -p "${SYSTEMD_SERVICE_DIR}"
-    install -m 644 "${source_dir}/heki.service" "${SYSTEMD_SERVICE_DIR}/heki.service"
+    mkdir -p "${SYSTEMD_SERVICE_DIR}" || return 1
+    install -m 644 "${source_dir}/heki.service" "${SYSTEMD_SERVICE_DIR}/heki.service" || return 1
     install -m 644 "${source_dir}/heki@.service" "${SYSTEMD_SERVICE_DIR}/heki@.service"
 }
 
@@ -431,46 +429,168 @@ install_acme() {
     fi
 }
 
-install_mgmt_script() {
-    local tmp_script
-    tmp_script=$(mktemp)
-    local api_url="https://api.github.com/repos/${GITHUB_REPO}/contents/heki.sh"
-
-    require_secure_url "${api_url}" || exit 1
-    require_secure_url "${MGMT_SCRIPT_URL}" || exit 1
-
-    if ! curl -fsSL -H "Accept: application/vnd.github.v3.raw" -o "${tmp_script}" "${api_url}"; then
-        if ! curl -fsSL -o "${tmp_script}" "${MGMT_SCRIPT_URL}"; then
-            rm -f "${tmp_script}"
-            echo -e "${red}下载 heki 管理脚本失败${plain}"
-            exit 1
+# Keep this block identical in both standalone installers.
+collect_install_services() {
+    HEKI_INSTALL_UNITS=()
+    HEKI_INSTALL_UNITS_COLLECTED=1
+    local listing unit load active _description executable
+    if [[ "${SERVICE_MANAGER:-systemd}" == openrc ]]; then
+        if systemctl is-active --quiet heki; then HEKI_INSTALL_UNITS+=(heki); fi
+        return 0
+    fi
+    listing=$(systemctl list-units --all --type=service --no-legend --plain 'heki.service' 'heki@*.service') || return 1
+    while read -r unit load active _description; do
+        [[ "$unit" == heki.service || "$unit" =~ ^heki@[A-Za-z0-9._-]+\.service$ ]] || continue
+        [[ "$load" == loaded ]] || continue
+        case "$active" in active|activating|reloading) ;; *) continue ;; esac
+        executable=$(systemctl show "$unit" --property=ExecStart --value) || return 1
+        if [[ "$executable" == *"path=${HEKI_INSTALL_DIR}/heki ;"* ]]; then
+            HEKI_INSTALL_UNITS+=("$unit")
         fi
-    fi
-
-    if [[ ! -s "${tmp_script}" ]]; then
-        rm -f "${tmp_script}"
-        echo -e "${red}下载 heki 管理脚本失败：文件为空${plain}"
-        exit 1
-    fi
-
-    if ! head -1 "${tmp_script}" | grep -q "^#!/bin/bash"; then
-        rm -f "${tmp_script}"
-        echo -e "${red}下载 heki 管理脚本失败：脚本头无效${plain}"
-        exit 1
-    fi
-
-    if ! bash -n "${tmp_script}" 2>/tmp/heki-script-check.err; then
-        echo -e "${red}下载 heki 管理脚本失败：语法校验未通过${plain}"
-        cat /tmp/heki-script-check.err
-        rm -f /tmp/heki-script-check.err "${tmp_script}"
-        exit 1
-    fi
-
-    rm -f /tmp/heki-script-check.err
-    mkdir -p "$(dirname "${HEKI_MGMT_SCRIPT_PATH}")"
-    install -m 755 "${tmp_script}" "${HEKI_MGMT_SCRIPT_PATH}"
-    rm -f "${tmp_script}"
+    done <<< "$listing"
 }
+
+stop_install_services() {
+    local unit result=0
+    # Compatibility for rollback helpers invoked without a transaction snapshot.
+    if [[ "${HEKI_INSTALL_UNITS_COLLECTED:-0}" != 1 ]]; then
+        systemctl stop heki
+        return $?
+    fi
+    for unit in "${HEKI_INSTALL_UNITS[@]}"; do
+        systemctl stop "$unit" || result=1
+    done
+    return "$result"
+}
+
+start_install_services() {
+    local unit result=0
+    if [[ "${HEKI_INSTALL_UNITS_COLLECTED:-0}" != 1 ]]; then
+        systemctl start heki
+        return $?
+    fi
+    for unit in "${HEKI_INSTALL_UNITS[@]}"; do
+        systemctl start "$unit" || result=1
+    done
+    return "$result"
+}
+
+check_install_services() {
+    local unit round pid
+    local pids=()
+    [[ ${#HEKI_INSTALL_UNITS[@]} -gt 0 ]] || return 0
+    if [[ "${SERVICE_MANAGER:-systemd}" != openrc ]]; then
+        for unit in "${HEKI_INSTALL_UNITS[@]}"; do
+            pid=$(systemctl show "$unit" --property=MainPID --value) || return 1
+            [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+            pids+=("$pid")
+        done
+    fi
+    # Check repeatedly: a service may enter automatic restart after start returned.
+    for ((round=0; round<3; round++)); do
+        sleep "$HEKI_INSTALL_HEALTH_DELAY" || return 1
+        local index=0
+        for unit in "${HEKI_INSTALL_UNITS[@]}"; do
+            systemctl is-active --quiet "$unit" || return 1
+            if [[ "${SERVICE_MANAGER:-systemd}" != openrc ]]; then
+                pid=$(systemctl show "$unit" --property=MainPID --value) || return 1
+                [[ "$pid" == "${pids[$index]}" ]] || return 1
+            fi
+            index=$((index + 1))
+        done
+    done
+}
+
+snapshot_install_service_files() {
+    HEKI_INSTALL_SERVICE_BACKUP="$1"
+    HEKI_INSTALL_SERVICE_PATHS=()
+    if [[ "${SERVICE_MANAGER:-systemd}" == openrc ]]; then
+        HEKI_INSTALL_SERVICE_PATHS+=("$OPENRC_SERVICE_FILE")
+    else
+        local service_dir="${HEKI_SYSTEMD_SERVICE_DIR:-/etc/systemd/system}"
+        HEKI_INSTALL_SERVICE_PATHS+=("$service_dir/heki.service" "$service_dir/heki@.service")
+    fi
+    HEKI_INSTALL_SERVICE_PATHS+=("$HEKI_MGMT_SCRIPT_PATH")
+    mkdir -p "$HEKI_INSTALL_SERVICE_BACKUP" || return 1
+    local path index=0
+    for path in "${HEKI_INSTALL_SERVICE_PATHS[@]}"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            cp -Pp "$path" "$HEKI_INSTALL_SERVICE_BACKUP/$index" || return 1
+        fi
+        index=$((index + 1))
+    done
+}
+
+restore_install_service_files() {
+    local path index=0
+    for path in "${HEKI_INSTALL_SERVICE_PATHS[@]}"; do
+        if [[ -e "$HEKI_INSTALL_SERVICE_BACKUP/$index" || -L "$HEKI_INSTALL_SERVICE_BACKUP/$index" ]]; then
+            rm -f -- "$path" || return 1
+            cp -Pp "$HEKI_INSTALL_SERVICE_BACKUP/$index" "$path" || return 1
+        else
+            rm -f -- "$path" || return 1
+        fi
+        index=$((index + 1))
+    done
+}
+
+cleanup_created_install_configs() {
+    if [[ "${HEKI_INSTALL_CONFIG_CREATED:-0}" == 1 ]]; then
+        rm -f -- "${HEKI_CONFIG_DIR}/heki.conf" || return 1
+        HEKI_INSTALL_CONFIG_CREATED=0
+    fi
+    local path
+    for path in "${HEKI_INSTALL_CREATED_RUNTIME_FILES[@]:-}"; do
+        [[ -n "$path" ]] || continue
+        rm -f -- "$path" || return 1
+    done
+    HEKI_INSTALL_CREATED_RUNTIME_FILES=()
+}
+
+prepare_mgmt_script() {
+    local target="$1"
+    require_secure_url "$MGMT_SCRIPT_URL" || return 1
+    # An explicitly selected source (including offline delivery) takes precedence.
+    if [[ -n "${HEKI_MGMT_SCRIPT_URL:-}" || -n "${DOWNLOAD_BASE:-}" ]]; then
+        curl -fsSL -o "$target" "$MGMT_SCRIPT_URL" || return 1
+    else
+        curl -fsSL -H 'Accept: application/vnd.github.v3.raw' -o "$target" \
+            "https://api.github.com/repos/${GITHUB_REPO}/contents/heki.sh" || \
+            curl -fsSL -o "$target" "$MGMT_SCRIPT_URL" || return 1
+    fi
+    [[ -s "$target" ]] && head -1 "$target" | grep -q '^#!/bin/bash' || return 1
+    bash -n "$target" || return 1
+}
+
+install_mgmt_script() {
+    local source="$1" staged
+    mkdir -p "$(dirname "$HEKI_MGMT_SCRIPT_PATH")" || return 1
+    staged=$(mktemp "${HEKI_MGMT_SCRIPT_PATH}.new.XXXXXX") || return 1
+    if ! install -m 755 "$source" "$staged" || ! mv -f -- "$staged" "$HEKI_MGMT_SCRIPT_PATH"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+}
+
+install_hopping_dependency() {
+    command -v nft >/dev/null 2>&1 && return 0
+    if [[ "${HEKI_INSTALL_NFTABLES:-0}" != 1 ]]; then
+        echo -e "${yellow}未找到 nftables；自动端口跳跃需此可选组件。可用 HEKI_INSTALL_NFTABLES=1 重新运行安装脚本安装。${plain}"
+        return 0
+    fi
+    local result=0
+    case "$release" in
+        alpine) apk add --no-cache nftables || result=$? ;;
+        centos) yum install -y nftables || result=$? ;;
+        *) apt-get install -y nftables || result=$? ;;
+    esac
+    if [[ "$result" != 0 ]]; then
+        echo -e "${yellow}可选 nftables 安装失败；普通节点可继续使用，自动端口跳跃启用前需安装 nftables。${plain}"
+    fi
+    # Do not run nft or enable Heki firewall management here.
+    return 0
+}
+# End shared installer helpers.
 
 download_release_tarball() {
     local version="$1"
@@ -596,13 +716,17 @@ rollback_installed_release() {
     fi
 
     echo -e "${yellow}新版本启用失败，正在恢复旧版本 ${HEKI_INSTALL_BACKUP_DIR}${plain}"
-    systemctl stop heki >/dev/null 2>&1 || echo -e "${yellow}停止新版本服务失败，继续尝试目录恢复${plain}"
+    if ! stop_install_services; then
+        echo -e "${red}无法停止所有新版本实例，保留备份，未切换目录${plain}"
+        return 1
+    fi
     if restore_previous_install_dir; then
         directory_restored=1
         HEKI_INSTALL_ACTIVATED=0
     else
         result=1
     fi
+    cleanup_created_install_configs || result=1
     # 即使目录恢复失败也尝试恢复配置；配置备份不能在此时被清理。
     if [[ -n "${config_backup}" && -f "${config_backup}" ]]; then
         if ! cp -p "${config_backup}" "${HEKI_CONFIG_DIR}/heki.conf"; then
@@ -611,7 +735,9 @@ rollback_installed_release() {
         fi
     fi
     if [[ "${directory_restored}" == "1" ]]; then
-        if ! "${service_file_installer}" "${HEKI_INSTALL_DIR}"; then
+        if [[ -n "${HEKI_INSTALL_SERVICE_BACKUP:-}" ]]; then
+            restore_install_service_files || result=1
+        elif ! "${service_file_installer}" "${HEKI_INSTALL_DIR}"; then
             echo -e "${red}旧服务文件恢复失败，请人工检查${plain}"
             result=1
         fi
@@ -619,10 +745,12 @@ rollback_installed_release() {
             echo -e "${red}旧服务文件重新加载失败${plain}"
             result=1
         fi
-        if [[ "${service_was_running}" == "1" ]]; then
-            if ! systemctl start heki; then
+        if [[ "$result" == 0 && "${service_was_running}" == "1" ]]; then
+            if ! start_install_services; then
                 echo -e "${red}旧版本已恢复，但服务启动失败，请人工检查${plain}"
                 result=1
+            elif [[ "${HEKI_INSTALL_UNITS_COLLECTED:-0}" == 1 ]]; then
+                check_install_services || result=1
             fi
         fi
     fi
@@ -644,6 +772,12 @@ fail_install_and_rollback() {
     local config_backup="$2"
     local work_dir="$3"
     local service_was_running="${4:-1}"
+    # A second signal must not re-enter rollback after the old directory is restored.
+    trap "" INT TERM
+    if [[ "${HEKI_INSTALL_ENABLED_NEW:-0}" == 1 ]]; then
+        systemctl disable heki || return 1
+        HEKI_INSTALL_ENABLED_NEW=0
+    fi
     if [[ -n "${HEKI_INSTALL_BACKUP_DIR}" ]]; then
         if ! rollback_installed_release "${service_file_installer}" "${config_backup}" "${service_was_running}"; then
             echo -e "${red}自动回滚未完全成功，保留现场和配置备份: ${work_dir}${plain}"
@@ -651,28 +785,35 @@ fail_install_and_rollback() {
         fi
     else
         if [[ "${HEKI_INSTALL_ACTIVATED:-0}" == "1" ]]; then
-            systemctl stop heki >/dev/null 2>&1 || true
+            stop_install_services || return 1
             if ! rm -rf -- "${HEKI_INSTALL_DIR}"; then
                 echo -e "${red}新安装目录清理失败，保留现场: ${HEKI_INSTALL_DIR}${plain}"
                 return 1
             fi
             HEKI_INSTALL_ACTIVATED=0
         fi
-        if [[ "${HEKI_INSTALL_CONFIG_CREATED:-0}" == "1" ]]; then
-            rm -f -- "${HEKI_CONFIG_DIR}/heki.conf" || return 1
-            HEKI_INSTALL_CONFIG_CREATED=0
+        cleanup_created_install_configs || return 1
+        if [[ -n "${HEKI_INSTALL_SERVICE_BACKUP:-}" ]]; then
+            restore_install_service_files || return 1
+            systemctl daemon-reload || return 1
         fi
     fi
     rm -rf -- "${work_dir}"
     return 1
 }
 
-install_heki() {
+install_heki() (
     local install_parent work_dir tarball unpack_dir staged_dir last_version raw_version beta_tag
-    local all_releases current_tag had_config health_status service_was_running
+    local all_releases current_tag had_config service_was_running
     local config_backup runtime_file required_file
     install_parent="$(dirname "${HEKI_INSTALL_DIR}")"
     mkdir -p "${install_parent}" || return 1
+    HEKI_INSTALL_LOCK_DIR="${HEKI_INSTALL_DIR}.install-lock"
+    if ! mkdir "$HEKI_INSTALL_LOCK_DIR"; then
+        echo -e "${red}已有安装任务或遗留安装锁: ${HEKI_INSTALL_LOCK_DIR}；确认没有安装进程后再清理${plain}"
+        return 1
+    fi
+    trap 'rmdir -- "$HEKI_INSTALL_LOCK_DIR" 2>/dev/null || true' EXIT
     work_dir="$(mktemp -d "${install_parent}/.heki-install.XXXXXX")" || return 1
     tarball="${work_dir}/heki.tar.gz"
     unpack_dir="${work_dir}/unpacked"
@@ -682,6 +823,12 @@ install_heki() {
     HEKI_INSTALL_FAILED_DIR=""
     HEKI_INSTALL_ACTIVATED=0
     HEKI_INSTALL_CONFIG_CREATED=0
+    HEKI_INSTALL_CREATED_RUNTIME_FILES=()
+    HEKI_INSTALL_COMMITTED=0
+    local fresh_install=0
+    [[ -e "$HEKI_INSTALL_DIR" ]] || fresh_install=1
+    HEKI_INSTALL_SERVICE_BACKUP=""
+    HEKI_INSTALL_ENABLED_NEW=0
     had_config=0
     if [[ -f "${HEKI_CONFIG_DIR}/heki.conf" ]]; then
         had_config=1
@@ -769,31 +916,35 @@ install_heki() {
         return 1
     fi
 
-    service_was_running=0
-    if check_status; then
-        service_was_running=1
+    if ! prepare_mgmt_script "$work_dir/heki.sh"; then
+        echo -e "${red}管理脚本下载或检查失败，未停止现有服务${plain}"
+        rm -rf -- "$work_dir"
+        return 1
     fi
-    # 停服切换到健康检查通过之间收到 INT/TERM 时，按当前状态回滚或恢复旧版服务。
-    # work_dir 为空说明函数已返回（局部变量失效），不在切换窗口内，直接退出。
+    if ! collect_install_services || ! snapshot_install_service_files "$work_dir/services"; then
+        echo -e "${red}无法完整读取服务状态或备份服务文件，取消更新${plain}"
+        rm -rf -- "$work_dir"
+        return 1
+    fi
+    service_was_running=0
+    [[ ${#HEKI_INSTALL_UNITS[@]} -eq 0 ]] || service_was_running=1
     trap '
-        if [[ -z "${work_dir}" ]]; then
+        trap "" INT TERM
+        if [[ "$HEKI_INSTALL_COMMITTED" == 1 ]]; then
+            echo -e "${yellow}安装已完成，备份清理被中断；保留当前版本，残留文件位于 ${work_dir} ${HEKI_INSTALL_BACKUP_DIR}${plain}"
             exit 1
         fi
-        if [[ -n "${HEKI_INSTALL_BACKUP_DIR}" || "${HEKI_INSTALL_ACTIVATED:-0}" == "1" ]]; then
-            fail_install_and_rollback install_runtime_service_files "${config_backup}" "${work_dir}" "${service_was_running}" || true
-        elif [[ "${service_was_running}" == "1" ]]; then
-            systemctl start heki >/dev/null 2>&1 || true
+        if [[ -n "${HEKI_INSTALL_BACKUP_DIR}" || "${HEKI_INSTALL_ACTIVATED:-0}" == 1 ]]; then
+            fail_install_and_rollback install_runtime_service_files "$config_backup" "$work_dir" "$service_was_running" || true
+        else
+            start_install_services || true
         fi
         exit 1
     ' INT TERM
-    if [[ "${service_was_running}" == "1" ]]; then
-        if ! systemctl stop heki; then
-            echo -e "${red}无法停止现有服务，取消切换${plain}"
-            rm -rf -- "${work_dir}"
-            return 1
-        fi
-    else
-        systemctl stop heki >/dev/null 2>&1 || true
+    if ! stop_install_services; then
+        echo -e "${red}无法停止所有实例，取消更新并恢复原运行状态${plain}"
+        start_install_services || echo -e "${red}部分实例恢复失败，请检查服务状态${plain}"
+        return 1
     fi
 
     if ! activate_staged_release "${staged_dir}"; then
@@ -801,7 +952,7 @@ install_heki() {
             fail_install_and_rollback install_runtime_service_files "${config_backup}" "${work_dir}" "${service_was_running}" || return 1
         fi
         if [[ "${service_was_running}" == "1" && -d "${HEKI_INSTALL_DIR}" && -z "${HEKI_INSTALL_BACKUP_DIR}" ]]; then
-            if ! systemctl start heki; then
+            if ! start_install_services; then
                 echo -e "${red}切换失败后旧版本服务启动失败，保留现场: ${work_dir}${plain}"
                 return 1
             fi
@@ -810,7 +961,7 @@ install_heki() {
         return 1
     fi
     if ! install_runtime_service_files "${HEKI_INSTALL_DIR}" || \
-        ! systemctl daemon-reload || ! systemctl enable heki; then
+        ! systemctl daemon-reload; then
         echo -e "${red}新服务文件安装或启用失败${plain}"
         fail_install_and_rollback install_runtime_service_files "${config_backup}" "${work_dir}" "${service_was_running}" || return 1
     fi
@@ -831,7 +982,8 @@ install_heki() {
     fi
 
     for runtime_file in blockList whiteList dns.yml routes.toml; do
-        if [[ -f "${HEKI_INSTALL_DIR}/${runtime_file}" && ! -e "${HEKI_CONFIG_DIR}/${runtime_file}" ]]; then
+        if [[ -f "${HEKI_INSTALL_DIR}/${runtime_file}" && ! -e "${HEKI_CONFIG_DIR}/${runtime_file}" && ! -L "${HEKI_CONFIG_DIR}/${runtime_file}" ]]; then
+            HEKI_INSTALL_CREATED_RUNTIME_FILES+=("${HEKI_CONFIG_DIR}/${runtime_file}")
             if ! cp "${HEKI_INSTALL_DIR}/${runtime_file}" "${HEKI_CONFIG_DIR}/${runtime_file}"; then
                 echo -e "${red}运行配置 ${runtime_file} 写入失败${plain}"
                 fail_install_and_rollback install_runtime_service_files "${config_backup}" "${work_dir}" "${service_was_running}" || return 1
@@ -839,26 +991,29 @@ install_heki() {
         fi
     done
 
-    if [[ "${had_config}" == "1" || -n "${HEKI_INSTALL_BACKUP_DIR}" ]]; then
-        health_status=0
-        if ! systemctl start heki; then
-            health_status=1
-        elif ! sleep "${HEKI_INSTALL_HEALTH_DELAY}"; then
-            health_status=1
-        else
-            check_status
-            health_status=$?
+    if ! start_install_services || ! check_install_services; then
+        echo -e "${red}新版本实例健康检查失败${plain}"
+        fail_install_and_rollback install_runtime_service_files "$config_backup" "$work_dir" "$service_was_running" || return 1
+    fi
+    if ! install_mgmt_script "$work_dir/heki.sh"; then
+        echo -e "${red}管理脚本安装失败${plain}"
+        fail_install_and_rollback install_runtime_service_files "$config_backup" "$work_dir" "$service_was_running" || return 1
+    fi
+    if [[ "$fresh_install" == 1 ]]; then
+        HEKI_INSTALL_ENABLED_NEW=1
+        if ! systemctl enable heki; then
+            fail_install_and_rollback install_runtime_service_files "$config_backup" "$work_dir" "$service_was_running" || return 1
         fi
-        if [[ "${health_status}" != "0" ]]; then
-            echo -e "${red}新版本健康检查失败${plain}"
-            fail_install_and_rollback install_runtime_service_files "${config_backup}" "${work_dir}" "${service_was_running}" || return 1
-        fi
-        echo -e "${green}heki 重启成功${plain}"
     fi
 
+    # From here on the checked new version is authoritative; cleanup is not rollback.
+    HEKI_INSTALL_COMMITTED=1
     if [[ -n "${HEKI_INSTALL_BACKUP_DIR}" ]]; then
-        rm -rf -- "${HEKI_INSTALL_BACKUP_DIR}"
-        HEKI_INSTALL_BACKUP_DIR=""
+        if rm -rf -- "${HEKI_INSTALL_BACKUP_DIR}"; then
+            HEKI_INSTALL_BACKUP_DIR=""
+        else
+            echo -e "${yellow}旧备份清理失败，当前版本不受影响: ${HEKI_INSTALL_BACKUP_DIR}${plain}"
+        fi
     fi
     if [[ -n "${HEKI_INSTALL_FAILED_DIR}" ]]; then
         rm -rf -- "${HEKI_INSTALL_FAILED_DIR}"
@@ -868,10 +1023,9 @@ install_heki() {
     HEKI_INSTALL_CONFIG_CREATED=0
     trap - INT TERM
     rm -rf -- "${work_dir}"
-    echo -e "${green}heki v${last_version}${plain} 安装完成，已设置开机自启 (${SERVICE_MANAGER})"
-    install_mgmt_script
+    echo -e "${green}heki v${last_version}${plain} 安装完成；已恢复原运行实例，原停止实例保持停止 (${SERVICE_MANAGER})"
     print_post_install_guide
-}
+)
 
 main() {
 print_banner "Heki 安装脚本"
@@ -886,7 +1040,8 @@ else
 fi
 
 print_subsection "安装基础依赖"
-install_base
+install_base || exit 1
+install_hopping_dependency
 
 if ! detect_service_manager; then
     exit 1
@@ -898,6 +1053,8 @@ echo -e "  服务管理器: ${green}${SERVICE_MANAGER}${plain}"
 print_subsection "安装可选组件"
 echo -e "  acme.sh 用于自动申请 TLS 证书，不需要自动证书时可忽略"
 install_acme
+first_install=0
+[[ -e "$HEKI_INSTALL_DIR/heki" ]] || first_install=1
 if ! install_heki; then
     echo -e "${red}Heki 安装或升级未完成${plain}"
     exit 1
@@ -905,13 +1062,13 @@ fi
 
 # 首次安装后自动运行配置引导
 # 检查配置文件是否包含必要的配置项（panel_url）
-if [[ -f "${HEKI_CONFIG_DIR}/heki.conf" ]] && grep -q "panel_url=https://your-panel.com" "${HEKI_CONFIG_DIR}/heki.conf" 2>/dev/null; then
+if [[ "$first_install" == 1 && -f "${HEKI_CONFIG_DIR}/heki.conf" ]] && grep -q "panel_url=https://your-panel.com" "${HEKI_CONFIG_DIR}/heki.conf" 2>/dev/null; then
     print_banner "首次配置引导"
     echo -e "  检测到当前仍是示例配置，即将进入交互式配置"
     echo -e "  按 ${yellow}Ctrl+C${plain} 可跳过，稍后手动执行 ${green}heki setup${plain}"
     sleep 2
     heki setup
-elif [[ ! -f "${HEKI_CONFIG_DIR}/heki.conf" ]]; then
+elif [[ "$first_install" == 1 && ! -f "${HEKI_CONFIG_DIR}/heki.conf" ]]; then
     print_banner "首次配置引导"
     echo -e "  检测到当前还没有有效配置，即将进入交互式配置"
     echo -e "  按 ${yellow}Ctrl+C${plain} 可跳过，稍后手动执行 ${green}heki setup${plain}"
